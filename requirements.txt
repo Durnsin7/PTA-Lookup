@@ -1,0 +1,4 @@
+flask
+httpx
+openai>=1.30.0
+beautifulsoup4
