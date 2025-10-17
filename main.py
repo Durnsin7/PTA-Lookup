@@ -29,7 +29,8 @@ import os
 import re
 import time
 import json
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import httpx
 from flask import Flask, request, jsonify, render_template_string
@@ -60,6 +61,8 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+MAX_BATCH_WORKERS = max(1, min(int(os.environ.get("PTA_MAX_BATCH_WORKERS", "5")), 10))
 
 # Simple in-memory cache (MVP)
 search_cache: Dict[str, Any] = {}
@@ -357,17 +360,17 @@ def index():
     return render_template_string(INDEX_HTML)
 
 
-@app.post("/api/find")
-def api_find():
-    data = request.get_json(force=True, silent=True) or {}
-    school = (data.get("school") or "").strip()
-    city = (data.get("city") or "").strip()
-    state = (data.get("state") or "").strip()
+def run_pta_lookup(school: str, city: str, state: str) -> Dict[str, Any]:
+    """Core lookup logic shared by single + batch endpoints."""
+    school = (school or "").strip()
+    city = (city or "").strip()
+    state = (state or "").strip()
 
     if not (school and city and state and len(state) == 2):
-        return jsonify({"error": "Provide school/PTA name, city, and 2-letter state."}), 400
+        raise ValueError("Provide school/PTA name, city, and 2-letter state.")
 
-    # Build queries with a few variants (PTA/PTSA)
+    state = state.upper()
+
     queries = [
         f"{school} {city} {state} PTA",
         f"{school} {city} {state} PTSA",
@@ -377,7 +380,6 @@ def api_find():
     seen = {}
     candidates: List[Dict[str, Any]] = []
 
-    # Collect unique top candidates from Brave
     for q in queries:
         try:
             results = brave_search(q, count=8)
@@ -387,26 +389,115 @@ def api_find():
                     continue
                 seen[url] = True
                 candidates.append(r)
-        except Exception as e:
-            # continue, partial results are fine
+        except Exception:
             continue
 
     if not candidates:
-        return jsonify({"error": "No candidate results found from search."}), 404
+        raise LookupError("No candidate results found from search.")
 
-    # Score with OpenAI
     scored = score_candidates(school, city, state, candidates)
 
-    # Choose the best above a threshold; tune as needed
     BEST_THRESHOLD = 70
     best = scored[0] if scored and scored[0]["score"] >= BEST_THRESHOLD else None
     alternates = scored[1:5] if scored else []
 
-    return jsonify({
+    return {
+        "ok": True,
         "query": {"school": school, "city": city, "state": state},
         "best": best,
         "alternates": alternates,
         "total_considered": len(candidates),
+    }
+
+
+def _batch_worker(item: Dict[str, Any]) -> Dict[str, Any]:
+    school = (item.get("school") if isinstance(item, dict) else "") or ""
+    city = (item.get("city") if isinstance(item, dict) else "") or ""
+    state = (item.get("state") if isinstance(item, dict) else "") or ""
+    try:
+        return run_pta_lookup(school, city, state)
+    except ValueError as e:
+        return {
+            "ok": False,
+            "query": {"school": school.strip(), "city": city.strip(), "state": state.strip()},
+            "error": str(e),
+            "status": 400,
+        }
+    except LookupError as e:
+        return {
+            "ok": False,
+            "query": {"school": school.strip(), "city": city.strip(), "state": state.strip()},
+            "error": str(e),
+            "status": 404,
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "query": {"school": school.strip(), "city": city.strip(), "state": state.strip()},
+            "error": f"Lookup failed: {e}",
+            "status": 500,
+        }
+
+
+@app.post("/api/find")
+def api_find():
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        result = run_pta_lookup(data.get("school"), data.get("city"), data.get("state"))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    except Exception as e:
+        return jsonify({"error": f"Lookup failed: {e}"}), 500
+
+    return jsonify(result)
+
+
+@app.post("/api/batch_find")
+def api_batch_find():
+    data = request.get_json(force=True, silent=True) or {}
+    ptas = []
+    if isinstance(data, dict):
+        ptas = data.get("ptas") or data.get("queries") or []
+    elif isinstance(data, list):
+        ptas = data
+
+    if not isinstance(ptas, list) or not ptas:
+        return jsonify({"error": "Provide a non-empty 'ptas' list with school, city, state."}), 400
+
+    results: List[Optional[Dict[str, Any]]] = [None] * len(ptas)
+    max_workers = min(len(ptas), MAX_BATCH_WORKERS)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_map = {
+            executor.submit(_batch_worker, item): idx for idx, item in enumerate(ptas)
+        }
+        for future in as_completed(future_map):
+            idx = future_map[future]
+            try:
+                results[idx] = future.result()
+            except Exception as e:
+                item = ptas[idx] if isinstance(idx, int) else {}
+                school = (item.get("school") if isinstance(item, dict) else "") or ""
+                city = (item.get("city") if isinstance(item, dict) else "") or ""
+                state = (item.get("state") if isinstance(item, dict) else "") or ""
+                results[idx] = {
+                    "ok": False,
+                    "query": {"school": school.strip(), "city": city.strip(), "state": state.strip()},
+                    "error": f"Lookup failed: {e}",
+                    "status": 500,
+                }
+
+    success = sum(1 for r in results if r and r.get("ok"))
+    failure = sum(1 for r in results if not (r and r.get("ok")))
+
+    return jsonify({
+        "count": len(ptas),
+        "success": success,
+        "failed": failure,
+        "max_workers": max_workers,
+        "results": results,
     })
 
 
